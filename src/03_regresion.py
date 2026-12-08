@@ -6,6 +6,11 @@ Compara, de menos a más flexibles:
     polinomial         -> grado elegido por validación cruzada
     por nudos (splines)-> número de nudos elegido por validación cruzada
 
+Se quita la animación del final del nivel (desde que Mario toca la bandera): ahí
+la persona ya no controla a Mario y la posición casi no cambia.
+Se prueban polinomios de grado 2 a 12 y de 3 a 25 nudos; si el elegido queda en
+el valor más alto de la rejilla, el script lo avisa (habría que ampliarla).
+
 Los episodios se separan 80 % entrenamiento / 20 % prueba. Los modelos se
 comparan y eligen SOLO con validación cruzada por episodio (GroupKFold) dentro
 del 80 % de entrenamiento. El 20 % de prueba queda reservado para el reporte
@@ -13,10 +18,11 @@ final: solo se usa si se ejecuta con --prueba.
 
 Uso:
     python src/03_regresion.py            # reporte de avance (prueba reservada)
-    python src/03_regresion.py --prueba   # reporte final (evalúa en prueba)
+    python src/03_regresion.py --prueba   # reporte final (evalúa en prueba UNA sola vez)
 Resultados (en resultados/):
     regresion_validacion.csv, regresion_curvas.png, curva_humana.joblib,
-    resumen_regresion.json, episodios_prueba.csv  (+ regresion_prueba.csv con --prueba)
+    resumen_regresion.json, episodios_prueba.csv
+    (+ regresion_prueba.csv y regresion_prueba.png con --prueba)
 """
 import argparse
 import json
@@ -39,6 +45,8 @@ import comun
 
 CADA_N_FOTOGRAMAS = 10  # fotogramas seguidos son casi iguales: tomamos 1 de cada 10
 SEMILLA = 0
+GRADOS = list(range(2, 13))   # polinomio
+NUDOS = list(range(3, 26))    # splines
 METRICAS = {"rmse": "neg_root_mean_squared_error", "mae": "neg_mean_absolute_error", "r2": "r2"}
 
 
@@ -69,8 +77,11 @@ def quitar_fuera_de_recorrido(df, resumen):
 
 
 def preparar_datos(resumen):
-    df = pd.read_parquet(comun.TABLA_FOTOGRAMAS).sort_values(["episodio", "fotograma"])
-    df = df.reset_index(drop=True)
+    df = comun.leer_fotogramas()
+    resumen["fotogramas_animacion_final"] = int(df.tras_final.sum())
+    print(f"Quité {int(df.tras_final.sum()):,} fotogramas de la animación del final del nivel "
+          f"({df.tras_final.mean():.1%}).")
+    df = df[~df.tras_final].reset_index(drop=True)
     ganados = df[df.resultado == "win"]
     resumen["solo_ganados"] = bool(ganados.episodio.nunique() >= 3)
     if resumen["solo_ganados"]:
@@ -98,11 +109,11 @@ def candidatos():
         # El escalado va DENTRO del pipeline: en cada partición se ajusta solo con entrenamiento
         "polinomial": (make_pipeline(MinMaxScaler(), PolynomialFeatures(include_bias=False),
                                      LinearRegression()),
-                       {"polynomialfeatures__degree": list(range(2, 9))}),
+                       {"polynomialfeatures__degree": GRADOS}),
         "nudos (splines)": (make_pipeline(MinMaxScaler(),
                                           SplineTransformer(degree=3, extrapolation="linear"),
                                           LinearRegression()),
-                            {"splinetransformer__n_knots": list(range(3, 16))}),
+                            {"splinetransformer__n_knots": NUDOS}),
     }
 
 
@@ -128,7 +139,7 @@ def main():
     print(f"Episodios: {len(ep_ent)} de entrenamiento (validación cruzada en {pliegues} pliegues), "
           f"{len(ep_pru)} reservados para prueba")
 
-    filas, modelos = [], {}
+    filas, modelos, en_borde = [], {}, []
     for nombre, (modelo, rejilla) in candidatos().items():
         busqueda = GridSearchCV(modelo, rejilla, cv=GroupKFold(n_splits=pliegues),
                                 scoring=METRICAS, refit="rmse")
@@ -136,6 +147,10 @@ def main():
         i, cv = busqueda.best_index_, busqueda.cv_results_
         params = {k.split("__")[1]: v for k, v in busqueda.best_params_.items()
                   if k.split("__")[1] in ("degree", "n_knots")}
+        for k, v in params.items():
+            resumen[f"mejor_{k}"] = int(v)
+            if v == max(GRADOS if k == "degree" else NUDOS):
+                en_borde.append(f"{nombre}: {k}={v}")
         filas.append({"modelo": nombre,
                       "hiperparametro": ", ".join(f"{k}={v}" for k, v in params.items()) or "-",
                       "RMSE_val_px": -cv["mean_test_rmse"][i],
@@ -147,6 +162,14 @@ def main():
     tabla = pd.DataFrame(filas).set_index("modelo").round(3)
     tabla.to_csv(comun.RESULTADOS / "regresion_validacion.csv")
     print("\nMétricas de VALIDACIÓN CRUZADA (promedio de los pliegues):\n", tabla.to_string())
+    resumen["rejilla"] = {"grado": [min(GRADOS), max(GRADOS)], "nudos": [min(NUDOS), max(NUDOS)]}
+    resumen["hiperparametro_en_borde"] = en_borde
+    if en_borde:
+        print("AVISO: el mejor valor quedó en el borde de la rejilla (" + "; ".join(en_borde) +
+              "). Conviene ampliar la búsqueda.")
+    else:
+        print(f"Los hiperparámetros elegidos quedan dentro de la rejilla (grado {min(GRADOS)}-"
+              f"{max(GRADOS)}, nudos {min(NUDOS)}-{max(NUDOS)}).")
 
     # Elegimos por RMSE de validación (sin la referencia); si uno más simple está a menos de 5 %,
     # preferimos el simple
@@ -159,6 +182,9 @@ def main():
                 comun.RESULTADOS / "curva_humana.joblib")
 
     if args.prueba:
+        if (comun.RESULTADOS / "regresion_prueba.csv").exists():
+            print("AVISO: la partida de prueba ya se había usado (existe regresion_prueba.csv). "
+                  "Si cambiaste el modelo después de verla, la evaluación ya no es independiente.")
         filas_p = []
         for nombre, modelo in modelos.items():
             pred = modelo.predict(X[i_pru])
@@ -168,6 +194,20 @@ def main():
         prueba = pd.DataFrame(filas_p).set_index("modelo").round(3)
         prueba.to_csv(comun.RESULTADOS / "regresion_prueba.csv")
         print("\nMétricas en PRUEBA (reporte final):\n", prueba.to_string())
+        resumen["episodios_usados_en_prueba"] = ep_pru
+        resumen["prueba_modelo_elegido"] = prueba.loc[elegido].to_dict()
+
+        # Gráfico de la partida de prueba con la curva elegida
+        fig, ax = plt.subplots(figsize=(9, 5))
+        ax.scatter(X[i_pru, 0], y[i_pru], s=6, color="tab:purple", alpha=0.5,
+                   label="partida de prueba (" + ", ".join(ep_pru) + ")")
+        t_p = np.linspace(0, X[i_pru, 0].max(), 400).reshape(-1, 1)
+        ax.plot(t_p, modelos[elegido].predict(t_p), color="tab:red", lw=2,
+                label=f"{elegido} (RMSE prueba {prueba.loc[elegido, 'RMSE_prueba_px']:.0f} px)")
+        ax.set(xlabel="Tiempo (s)", ylabel="Posición x (px)",
+               title="Curva humana elegida contra la partida de prueba")
+        ax.legend(fontsize=9)
+        fig.savefig(comun.RESULTADOS / "regresion_prueba.png", dpi=120, bbox_inches="tight")
     else:
         print(f"\nPrueba reservada: {len(ep_pru)} episodios (lista en episodios_prueba.csv). "
               "Usa --prueba solo para el reporte final.")

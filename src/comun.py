@@ -14,11 +14,34 @@ RAIZ = Path(__file__).resolve().parent.parent
 DATOS = RAIZ / "datos"
 RESULTADOS = RAIZ / "resultados"
 RESULTADOS.mkdir(exist_ok=True)
-TABLA_FOTOGRAMAS = RESULTADOS / "fotogramas_1-1.parquet"
+# Fotogramas humanos de todos los niveles de NIVELES_CONSEJOS (columna "nivel")
+TABLA_FOTOGRAMAS = RESULTADOS / "fotogramas_mundo1.parquet"
 
 FPS = 60          # el juego corre a 60 fotogramas por segundo
-NIVEL = "1-1"     # nivel con el que trabaja todo el proyecto
+NIVEL = "1-1"     # nivel que juega el agente (y el de la regresión)
+# Niveles cuyas jugadas humanas se usan como consejos del agente B. El 1-1 no
+# basta: la persona siempre toma el atajo y nunca salta el primer hueco; el
+# 1-2 y el 1-3 sí tienen huecos y el 1-4 tiene fosos de lava.
+NIVELES_CONSEJOS = ("1-1", "1-2", "1-3", "1-4")
 MITAD_NIVEL = 1600  # x aproximada de la mitad del nivel 1-1 (la meta está cerca de x = 3160)
+HITOS = (500, 1000, 1500)  # distancias (px) en las que se compara el tiempo agente vs. persona
+
+
+def leer_fotogramas(niveles=(NIVEL,), solo_con_control=False):
+    """Lee la tabla del paso 1 filtrada por nivel.
+
+    solo_con_control=True deja solo los fotogramas en los que la persona
+    controla a Mario y ya empezó a jugar (quita la animación del final del
+    nivel, la entrada a tuberías, la muerte, la pausa al crecer y la espera
+    antes de la primera pulsación).
+    """
+    import pandas as pd
+
+    df = pd.read_parquet(TABLA_FOTOGRAMAS)
+    df = df[df.nivel.isin(niveles)]
+    if solo_con_control:
+        df = df[df.con_control]
+    return df.sort_values(["episodio", "fotograma"]).reset_index(drop=True)
 
 # ------------------------------------------------------ direcciones RAM
 PAGINA_X = 0x006D       # "página" (pantalla) en la que está Mario
@@ -32,6 +55,11 @@ ENEMIGO_X = 0x0087       # 5 bytes: 0x0087-0x008B
 MAPA_BLOQUES = 0x0500    # 0x0500-0x069F: 2 páginas de 13 filas x 16 columnas
 MUNDO = 0x075F           # mundo - 1
 NIVEL_RAM = 0x075C       # nivel - 1
+ESTADO_JUGADOR = 0x000E  # 8 = normal (la persona controla a Mario); otros = tubería, muerte, etc.
+MODO_JUEGO = 0x0770      # 1 = jugando; 2 = fin del mundo (después del hacha del castillo)
+JUGADOR_NORMAL = 8
+EN_ASTA = 3              # valor de EN_AIRE mientras Mario baja por el asta de la bandera
+FIN_DEL_MUNDO = 2        # valor de MODO_JUEGO al terminar el castillo (1-4)
 
 
 def posicion_x(ram):
@@ -50,11 +78,14 @@ def bloque(ram, x, y):
 
 
 # --------------------------------------------------- estado discreto
-# 2 (aire) x 5 (enemigo) x 3 (terreno) x 3 (velocidad) = 90 estados
-N_ESTADOS = 2 * 5 * 3 * 3
+# 2 (aire) x 5 (enemigo) x 4 (terreno) x 3 (velocidad) = 120 estados
 NOMBRES_ENEMIGO = ["lejos/ninguno", "48-96 px", "16-48 px", "0-16 px", "encima"]
-NOMBRES_TERRENO = ["libre", "obstáculo", "hueco"]
+NOMBRES_TERRENO = ["libre", "obstáculo bajo", "obstáculo alto", "hueco"]
 NOMBRES_VELOCIDAD = ["quieto", "lento", "rápido"]
+N_ENEMIGO, N_TERRENO, N_VELOCIDAD = len(NOMBRES_ENEMIGO), len(NOMBRES_TERRENO), len(NOMBRES_VELOCIDAD)
+N_ESTADOS = 2 * N_ENEMIGO * N_TERRENO * N_VELOCIDAD
+LIBRE, OBSTACULO_BAJO, OBSTACULO_ALTO, HUECO = range(N_TERRENO)
+BLOQUES_OBSTACULO_ALTO = 3  # desde 3 bloques por encima de los pies hay que mantener el salto
 
 
 def rango_enemigo(ram, mx):
@@ -77,16 +108,40 @@ def rango_enemigo(ram, mx):
     return 4
 
 
+def altura_obstaculo(ram, x, fila_y):
+    """Bloques sólidos seguidos en la columna x, desde la fila del cuerpo de Mario hacia arriba.
+
+    Es lo que a Mario le falta subir para pasar: frente a la tubería de 4
+    bloques vale 4 desde el suelo, y va bajando mientras Mario sube en el salto.
+    """
+    alto = 0
+    while alto < 6 and bloque(ram, x, fila_y - 16 * alto):
+        alto += 1
+    return alto
+
+
+def hay_suelo_debajo(ram, x, fila_y):
+    """¿Hay algún bloque en la columna x entre los pies de Mario y el fondo de la pantalla?"""
+    return any(bloque(ram, x, y) for y in range(fila_y + 16, 32 + 13 * 16, 16))
+
+
 def tipo_terreno(ram, mx):
-    """0 = libre, 1 = obstáculo a la altura de Mario, 2 = hueco en el suelo."""
+    """Qué hay delante de Mario (16 a 32 px).
+
+    0 = libre, 1 = obstáculo bajo (1-2 bloques), 2 = obstáculo alto (3 o más
+    bloques, como las tuberías altas del 1-1), 3 = hueco: no hay nada debajo
+    de los pies de Mario. Se mira debajo de los pies y no solo la fila inferior
+    de la pantalla para que en las plataformas del 1-3 (que flotan sobre el
+    vacío) "hueco" signifique el borde de la plataforma y no toda la plataforma.
+    """
     fila_y = int(ram[Y_PANTALLA]) + 16           # fila del cuerpo de Mario
     for dx in (16, 32):
         if bloque(ram, mx + dx, fila_y) or bloque(ram, mx + dx, fila_y - 16):
-            return 1
-    suelo_y = 32 + 12 * 16                         # fila inferior de la pantalla
-    if all(bloque(ram, mx + dx, suelo_y) == 0 for dx in (16, 32)):
-        return 2
-    return 0
+            alto = altura_obstaculo(ram, mx + dx, fila_y)
+            return OBSTACULO_ALTO if alto >= BLOQUES_OBSTACULO_ALTO else OBSTACULO_BAJO
+    if any(not hay_suelo_debajo(ram, mx + dx, fila_y) for dx in (16, 32)):
+        return HUECO
+    return LIBRE
 
 
 def rango_velocidad(ram):
@@ -97,19 +152,33 @@ def rango_velocidad(ram):
 
 
 def estado(ram):
-    """Convierte la RAM (2048 bytes) en un número de estado entre 0 y 89."""
+    """Convierte la RAM (2048 bytes) en un número de estado entre 0 y N_ESTADOS - 1."""
     mx = posicion_x(ram)
     aire = 1 if ram[EN_AIRE] != 0 else 0
-    return ((aire * 5 + rango_enemigo(ram, mx)) * 3 + tipo_terreno(ram, mx)) * 3 + rango_velocidad(ram)
+    s = aire * N_ENEMIGO + rango_enemigo(ram, mx)
+    s = s * N_TERRENO + tipo_terreno(ram, mx)
+    return s * N_VELOCIDAD + rango_velocidad(ram)
+
+
+def partes_estado(s):
+    """(aire, enemigo, terreno, velocidad) de un número de estado."""
+    s, vel = divmod(s, N_VELOCIDAD)
+    s, ter = divmod(s, N_TERRENO)
+    aire, ene = divmod(s, N_ENEMIGO)
+    return aire, ene, ter, vel
 
 
 def describir_estado(s):
-    vel = s % 3
-    ter = (s // 3) % 3
-    ene = (s // 9) % 5
-    aire = s // 45
+    aire, ene, ter, vel = partes_estado(s)
     return (f"{'aire' if aire else 'suelo'}, enemigo {NOMBRES_ENEMIGO[ene]}, "
             f"{NOMBRES_TERRENO[ter]}, {NOMBRES_VELOCIDAD[vel]}")
+
+
+def tiempo_hasta(t, x, distancia):
+    """Primer instante (s) en que x llega a `distancia`; NaN si nunca llega."""
+    t, x = np.asarray(t, dtype=float), np.asarray(x, dtype=float)
+    llega = np.flatnonzero(x >= distancia)
+    return float(t[llega[0]]) if len(llega) else float("nan")
 
 
 # ------------------------------------------------------------ acciones
